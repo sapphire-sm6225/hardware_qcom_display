@@ -22,20 +22,12 @@
 * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-/*
-* Changes from Qualcomm Technologies, Inc. are provided under the following license:
-* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-* SPDX-License-Identifier: BSD-3-Clause-Clear
-*/
-
 #include <dlfcn.h>
 #include <signal.h>
 #include <utils/constants.h>
 #include <utils/debug.h>
 #include <utils/locker.h>
 #include <utils/utils.h>
-#include <bitset>
-#include <vector>
 
 #include "color_manager.h"
 #include "core_impl.h"
@@ -49,10 +41,8 @@
 namespace sdm {
 
 CoreImpl::CoreImpl(BufferAllocator *buffer_allocator,
-                   SocketHandler *socket_handler,
-                   std::bitset<8> core_ids)
-  : buffer_allocator_(buffer_allocator), core_ids_(core_ids),
-    socket_handler_(socket_handler) {
+                   SocketHandler *socket_handler)
+  : buffer_allocator_(buffer_allocator), socket_handler_(socket_handler) {
 }
 
 DisplayError CoreImpl::Init() {
@@ -78,66 +68,41 @@ DisplayError CoreImpl::Init() {
     DLOGW("Unable to load = %s, error = %s", EXTENSION_LIBRARY_NAME, extension_lib_.Error());
   }
 
-  error = HWInfoInterface::Create(&hw_info_intf_, core_ids_);
+  error = HWInfoInterface::Create(&hw_info_intf_);
   if (error != kErrorNone) {
     goto CleanupOnError;
   }
 
-  if (hw_info_intf_.size() < core_ids_.count()) {
-    DLOGW("Requested %zu cores but only %zu initialized successfully",
-          core_ids_.count(), hw_info_intf_.size());
-  }
-
-  for (auto hw_info : hw_info_intf_) {
-    HWResourceInfo hw_resource;
-    error = hw_info->GetHWResourceInfo(&hw_resource);
-    if (error != kErrorNone) {
-      goto CleanupOnError;
-    }
-    hw_resource_.push_back(hw_resource);
-  }
-
-  error = comp_mgr_.Init(hw_resource_, hw_info_intf_, extension_intf_, buffer_allocator_, socket_handler_);
+  error = hw_info_intf_->GetHWResourceInfo(&hw_resource_);
   if (error != kErrorNone) {
     goto CleanupOnError;
   }
 
-  // Color manager is initialized only from the real DPU resource (core0/DSI, hw_resource_[0]).
-  // SPI has no color pipe/hw color-processing blocks, so it doesn't need or use a color
-  // manager -- this assumes hw_resource_[0] is always core0 (see core_id_mask validation).
-  error = ColorManagerProxy::Init(hw_resource_[0]);
+  error = comp_mgr_.Init(hw_resource_, extension_intf_, buffer_allocator_, socket_handler_);
+
+  if (error != kErrorNone) {
+    goto CleanupOnError;
+  }
+
+  error = ColorManagerProxy::Init(hw_resource_);
   // if failed, doesn't affect display core functionalities.
   if (error != kErrorNone) {
     DLOGW("Unable creating color manager and continue without it.");
   }
 
   // Populate hw_displays_info_ once.
-  {
-    hw_displays_info_.clear();
-    for (auto hw_info : hw_info_intf_) {
-      HWDisplaysInfo display_infos;
-      DisplayError err = hw_info->GetDisplaysStatus(&display_infos);
-      if (err != kErrorNone) {
-        DLOGW("GetDisplaysStatus failed for core %u. Error = %d", hw_info->GetCoreId(), err);
-        continue;  // non-fatal: proceed with what we have
-      }
-      hw_displays_info_.insert(display_infos.begin(), display_infos.end());
-    }
-    if (hw_displays_info_.empty()) {
-      DLOGE("No displays found across all cores.");
-      goto CleanupOnError;
-    }
+  error = hw_info_intf_->GetDisplaysStatus(&hw_displays_info_);
+  if (error != kErrorNone) {
+    DLOGW("Failed getting displays status. Error = %d", error);
   }
 
   signal(SIGPIPE, SIG_IGN);
   return kErrorNone;
 
 CleanupOnError:
-  for (auto hw_info : hw_info_intf_) {
-    HWInfoInterface::Destroy(hw_info);
+  if (hw_info_intf_) {
+    HWInfoInterface::Destroy(hw_info_intf_);
   }
-  hw_info_intf_.clear();
-  hw_resource_.clear();
 
   return error;
 }
@@ -148,10 +113,7 @@ DisplayError CoreImpl::Deinit() {
   ColorManagerProxy::Deinit();
 
   comp_mgr_.Deinit();
-  for (auto hw_info : hw_info_intf_) {
-    HWInfoInterface::Destroy(hw_info);
-  }
-  hw_info_intf_.clear();
+  HWInfoInterface::Destroy(hw_info_intf_);
 
   return kErrorNone;
 }
@@ -216,35 +178,17 @@ DisplayError CoreImpl::CreateDisplay(int32_t display_id, DisplayEventHandler *ev
   DisplayBase *display_base = NULL;
   DisplayType display_type = iter->second.display_type;
 
-  // Build sub-vector of hw_info interfaces relevant to each display's cores.
-  std::vector<HWInfoInterface*> hw_info_for_display;
-  if (display_id == -1) {
-    // display_id is not yet resolved (e.g. virtual display before HWInterface::Create()
-    // assigns one) -- DisplayId::GetCoreIdMap() would decode -1 as core_id_map = 0, not
-    // "all cores", so hand every core down and let the display's Init() pick the one it needs.
-    hw_info_for_display = hw_info_intf_;
-  } else {
-    // display_id is encoded (DisplayId format), so decode core_id_map directly.
-    DisplayId disp_id((uint32_t)display_id);
-    uint32_t core_id_map = disp_id.GetCoreIdMap();
-    for (auto info_intf : hw_info_intf_) {
-      if ((core_id_map >> info_intf->GetCoreId()) & 1) {
-        hw_info_for_display.push_back(info_intf);
-      }
-    }
-  }
-
   switch (display_type) {
     case kBuiltIn:
-      display_base = new DisplayBuiltIn(display_id, event_handler, hw_info_for_display,
+      display_base = new DisplayBuiltIn(display_id, event_handler, hw_info_intf_,
                                         buffer_allocator_, &comp_mgr_);
       break;
     case kPluggable:
-      display_base = new DisplayPluggable(display_id, event_handler, hw_info_for_display,
+      display_base = new DisplayPluggable(display_id, event_handler, hw_info_intf_,
                                           buffer_allocator_, &comp_mgr_);
       break;
     case kVirtual:
-      display_base = new DisplayVirtual(display_id, event_handler, hw_info_for_display,
+      display_base = new DisplayVirtual(display_id, event_handler, hw_info_intf_,
                                         buffer_allocator_, &comp_mgr_);
       break;
     default:
@@ -289,56 +233,22 @@ DisplayError CoreImpl::SetMaxBandwidthMode(HWBwModes mode) {
 
 DisplayError CoreImpl::GetFirstDisplayInterfaceType(HWDisplayInterfaceInfo *hw_disp_info) {
   SCOPE_LOCK(locker_);
-  if (hw_info_intf_.empty()) { return kErrorUndefined; }
-  // hw_info_intf_[0] is real DPU (core0), so primary display interface type is
-  // determined by the real DPU connector, not virtual/SPI cores.
-  return hw_info_intf_[0]->GetFirstDisplayInterfaceType(hw_disp_info);
+  return hw_info_intf_->GetFirstDisplayInterfaceType(hw_disp_info);
 }
 
 DisplayError CoreImpl::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
   SCOPE_LOCK(locker_);
-  hw_displays_info->clear();
-  bool any_success = false;
-  for (auto hw_info : hw_info_intf_) {
-    HWDisplaysInfo display_infos;
-    DisplayError error = hw_info->GetDisplaysStatus(&display_infos);
-    if (error != kErrorNone) {
-      DLOGW("GetDisplaysStatus failed for core %u. Error = %d", hw_info->GetCoreId(), error);
-      continue;
-    }
-    any_success = true;
-    hw_displays_info->insert(display_infos.begin(), display_infos.end());
+  DisplayError error = hw_info_intf_->GetDisplaysStatus(hw_displays_info);
+  if (kErrorNone == error) {
+    // Needed for error-checking in CreateDisplay(int32_t display_id, ...) and getting display-type.
+    hw_displays_info_ = *hw_displays_info;
   }
-  // Needed for error-checking in CreateDisplay(int32_t display_id, ...) and getting display-type.
-  hw_displays_info_ = *hw_displays_info;
-  if (!any_success && !hw_info_intf_.empty()) {
-    return kErrorUndefined;
-  }
-  return kErrorNone;
+  return error;
 }
 
 DisplayError CoreImpl::GetMaxDisplaysSupported(DisplayType type, int32_t *max_displays) {
   SCOPE_LOCK(locker_);
-  *max_displays = 0;
-  bool any_success = false;
-  for (auto hw_info : hw_info_intf_) {
-    int32_t tmp = 0;
-    DisplayError error = hw_info->GetMaxDisplaysSupported(type, &tmp);
-    if (error != kErrorNone) {
-      // Degrade gracefully, consistent with HWInfoInterface::Create()/GetDisplaysStatus():
-      // a per-core failure (e.g. card1/SPI absent) shouldn't fail the whole query when at
-      // least one other core answered.
-      DLOGW("GetMaxDisplaysSupported failed for core %u. Error = %d", hw_info->GetCoreId(),
-            error);
-      continue;
-    }
-    any_success = true;
-    *max_displays += tmp;
-  }
-  if (!any_success && !hw_info_intf_.empty()) {
-    return kErrorUndefined;
-  }
-  return kErrorNone;
+  return hw_info_intf_->GetMaxDisplaysSupported(type, max_displays);
 }
 
 bool CoreImpl::IsRotatorSupportedFormat(LayerBufferFormat format) {
@@ -347,3 +257,4 @@ bool CoreImpl::IsRotatorSupportedFormat(LayerBufferFormat format) {
 }
 
 }  // namespace sdm
+
